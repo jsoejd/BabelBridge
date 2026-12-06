@@ -1,0 +1,22 @@
+# Secrets — never commit
+*.key
+Data/
+config.json
+glossary*.json
+
+# Models (download separately)
+*.onnx
+models/
+
+# Python
+__pycache__/
+*.pyc
+
+# Build artifacts
+dist/
+build/
+*.exe
+
+# Logs
+*.log
+logs/

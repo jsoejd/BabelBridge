@@ -1,0 +1,7 @@
+assemblyai
+httpx
+requests
+numpy
+sounddevice
+PyAudioWPatch
+sherpa-onnx
