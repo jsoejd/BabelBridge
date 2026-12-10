@@ -2,6 +2,10 @@
 
 **Be peaceful.**
 
+> **中文简介**：实时双语同传字幕（英 → 中），为 Windows 上的会议和通话打造。捕获麦克风与系统声音，实时转写英语语音，再用**本地大模型**（腾讯混元 Hy-MT，经 Ollama 运行）逐句翻译，以悬浮双语字幕呈现——本地引擎下，会议文本不出本机。为母语中文、英文听力跟不上语速的人而做：一台 4GB 显存的普通笔记本就能跑，每句译文延迟约 0.2 秒。
+>
+> **快速上手**：装好 Python 3.11+，运行 `setup.bat` 一键部署（自动建虚拟环境、装依赖、下 VAD 模型、按显卡拉取翻译模型），再在设置里填入你自己的 AssemblyAI 密钥即可开始。详细部署指南见 [SETUP.md](SETUP.md)。
+
 Real-time bilingual (EN → ZH) live captioning for meetings and calls on Windows — built for a 4 GB-VRAM laptop. Named after the Babel fish: put it on, and language stops being the stressful part of the meeting.
 
 **Who it is for:** native Chinese speakers who need English — for work meetings, study, or following English-language content in real time. If you understand Chinese natively but English speech moves too fast to follow comfortably, this is for you.
