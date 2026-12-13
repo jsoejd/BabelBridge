@@ -1,0 +1,14 @@
+{
+  "_comment": "Example only. Copy to Data/glossary.json (next to the app) and edit. hotwords bias local ASR recognition; replacements fix known mis-hearings after recognition; model marks known model codes.",
+  "terms": [
+    {
+      "hotwords": [{"form": "deadline", "score": 2.0}],
+      "replacements": [{"wrong": "dead line", "right": "deadline"}]
+    },
+    {
+      "model": "AB15C",
+      "hotwords": [{"form": "AB15C", "score": 2.0}],
+      "replacements": []
+    }
+  ]
+}

@@ -73,7 +73,8 @@ echo    .venv\Scripts\python doctor.py
 echo  Then run the app:
 echo    .venv\Scripts\activate
 echo    python LiveCaption.py
-echo  In Settings, paste your AssemblyAI API key
-echo  (free at https://www.assemblyai.com). Guide: SETUP.md
+echo  Local ASR is the default in 5.1: put the X-ASR model folders
+echo  in models\ (see SETUP.md). AssemblyAI cloud ASR is optional;
+echo  paste its key in Settings if you use it. Guide: SETUP.md
 echo ============================================
 pause

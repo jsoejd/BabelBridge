@@ -5,3 +5,4 @@ numpy
 sounddevice
 PyAudioWPatch
 sherpa-onnx
+onnxruntime

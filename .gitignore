@@ -3,6 +3,7 @@
 Data/
 config.json
 glossary*.json
+!glossary.example.json
 
 # Models (download separately)
 *.onnx

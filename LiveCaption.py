@@ -1,12 +1,12 @@
-'''LiveCaption 5.0 — 实时同传（Windows 单文件版）
+'''LiveCaption 5.1 — 实时同传（Windows 单文件版）
 
-AssemblyAI 实时英文识别 → 断句 → 翻译（本地 Ollama / DeepSeek / Groq / 任意 OpenAI 兼容端点）→ 中英对照字幕。
+AssemblyAI / X-ASR 本地识别 → 断句 → 翻译（本地 Ollama / DeepSeek / Groq / 任意 OpenAI 兼容端点）→ 中英对照字幕。
 
-相对 3.0 Alpha 的主要改动：
+主要特性（历版累积）：
   1) 断句按「已提交文本」对齐（前缀 → 末尾锚点 → difflib），partial 被修订不会重复/漏译
   2) 翻译队列有界（JOB_MAX），满了丢最旧并标记，端到端延迟有上界
   3) 识别断线自动重连（指数退避）；连续失败会停采集并提示，已转写内容保留
-  4) 输入支持「系统声音（WASAPI 环回）」，线上会议对方的声音也能进字幕；可指定设备
+  4) 输入支持「系统声音（WASAPI 环回）」，线上通话对方的声音也能进字幕；可指定设备
   5) 音频统一按设备原生采样率采集再降到 16k 单声道；限长 20 秒，丢最旧
   6) 翻译带上下文 + 术语表；清理「译文：」等噪声
   7) Groq 真接入（Key DPAPI 加密、保存、一键测试、模型可选）；云端失败可回落本地
@@ -15,7 +15,7 @@ AssemblyAI 实时英文识别 → 断句 → 翻译（本地 Ollama / DeepSeek /
  10) 停止不清空记录；连续时间轴；配置持久化；轮转日志；--diagnose 一键诊断
  11) 采集优先 WASAPI、多格式回退；界面显示输入电平；无回调自动重启；诊断实测 1 秒电平
 
-运行：python LiveCaption_3_1.py        诊断：python LiveCaption_3_1.py --diagnose
+运行：python LiveCaption.py        诊断：python LiveCaption.py --diagnose
 '''
 
 from __future__ import annotations
@@ -109,6 +109,7 @@ except Exception:
 APP_DIR = Path(os.environ.get('LIVECAPTION_HOME') or (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent) / 'Data')
 CONFIG_FILE = APP_DIR / 'config.json'
 GLOSSARY_FILE = APP_DIR / 'glossary.txt'
+ASR_GLOSSARY_FILE = APP_DIR / 'glossary.json'  # 5.1：X-ASR 术语表（单一数据源）
 ASR_KEY_FILE = APP_DIR / 'assemblyai.key'
 CLOUD_KEY_FILE = APP_DIR / 'cloud.key'
 DEEPSEEK_KEY_FILE = APP_DIR / 'deepseek.key'
@@ -117,10 +118,22 @@ SESSION_DIR = APP_DIR / 'sessions'
 TARGET_RATE = 16000
 ASR_MODELS = {'Universal 3.5 Pro': 'universal-3-5-pro', 'Universal 3.6 Pro': 'universal-3-6-pro', 'Universal Streaming（英文 $0.15/h）': 'universal-streaming-english'}
 DEEPSEEK_ASR_LABEL = 'DeepSeek ASR（备用 · 10 秒分片）'
+XASR_ASR_LABEL = 'X-ASR 本地识别（离线 · 免费）'
+LOCAL_MODE_PREVIEW_LABEL = '边出边译（先出预览 · 快）'
+LOCAL_MODE_FINAL_LABEL = '定稿后译（等定稿 · 稳）'
+LOCAL_TRANSLATE_MODE_OPTIONS = [LOCAL_MODE_PREVIEW_LABEL, LOCAL_MODE_FINAL_LABEL]
+
+
+def _local_mode_label(mode):
+    return LOCAL_MODE_FINAL_LABEL if mode == 'final' else LOCAL_MODE_PREVIEW_LABEL
+
+
+def _local_mode_value(label):
+    return 'final' if label == LOCAL_MODE_FINAL_LABEL else 'preview'
 DEEPSEEK_ASR_URL = 'https://api.deepseek.com/v1/tools/asr'
 DEEPSEEK_ASR_CHUNK_SECONDS = 10.0
 DIRECTION_OPTIONS = ['自动检测（中英互译）', '英文 → 中文', '中文 → 英文']
-ASR_MODEL_OPTIONS = list(ASR_MODELS.keys()) + [DEEPSEEK_ASR_LABEL]
+ASR_MODEL_OPTIONS = list(ASR_MODELS.keys()) + [XASR_ASR_LABEL, DEEPSEEK_ASR_LABEL]
 ENGINES = ['本地 Ollama', 'DeepSeek', 'Groq', 'OpenAI 兼容（自定义）']
 GROQ_BASE_URL = 'https://api.groq.com/openai/v1'
 GROQ_MODELS = ['openai/gpt-oss-20b', 'openai/gpt-oss-120b', 'llama-3.3-70b-versatile']
@@ -185,8 +198,7 @@ PLACEHOLDER_ZH = ('翻译中…', '（积压跳过，未翻译）', '（已并�
                  '（模型未返回译文）', '（翻译超时）', '（网络断开，未译完）', '…')
 SENT_END_RE = re.compile('[.!?…。！？][\\"\')\\]]?$')
 ZH_LABEL_RE = re.compile('(译文|翻译)\\s*[:：]\\s*')
-DEFAULT_GLOSSARY = '# 术语表：英文 = 中文（一行一条，# 开头为注释）\n# 命中的术语会随原文一起送进模型，译文优先采用右侧说法\nquotation = 报价\nquote = 报价\npurchase order = 采购订单\nsample = 样件\ntooling = 模具\nstamping = 冲压\ndeep drawing = 拉深\ntolerance = 公差\nplating = 电镀\nsilver plating = 镀银\nbrazing = 钎焊\npickling = 酸洗\npassivation = 钝化\nstamping die = 冲压模具\nCMM = 三坐标测量\nPPAP = 生产件批准程序\nAPQP = 产品质量先期策划\nEAU = 年用量\nEXW = 工厂交货价\nDAP = 目的地交货价\nlead time = 交期\nMOQ = 最小起订量\nNRE = 一次性工程费\nscrap rate = 废品率\nfirst article = 首件\ndeviation = 让步接收\n'
-
+DEFAULT_GLOSSARY = '# 术语表：英文 = 中文（一行一条，# 开头为注释）\n# 命中的术语会随原文一起送进模型，译文优先采用右侧说法\n# 下面只是格式示例，按自己的需要增删\ndeadline = 截止时间\nsubtitle = 字幕\nmicrophone = 麦克风\nheadphones = 耳机\nkeyboard = 键盘\nsoftware update = 软件更新\n'
 class _DATA_BLOB(ctypes.Structure):
     _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_byte))]
 
@@ -262,6 +274,9 @@ class Config:
         self.vad_endpoint = True   # 5.0：本地 VAD 判定说完就催服务端切句
         self.denoise = True        # 5.0：麦克风频谱门降噪（稳态噪声）
         self.prefix_commit = True  # 5.0：前缀提交——只翻新增尾巴
+        self.asr_engine = 'local'  # 5.1：识别引擎 local(X-ASR 本地) | assemblyai | deepseek
+        self.local_translate_mode = 'preview'  # 5.1 修订：本地翻译时机 preview 边出边译 | final 定稿后译
+        self.smart_turn = True  # 5.1 语义断句：Smart Turn 判断没说完时持有切句（仅本地引擎）
         for key, value in kw.items():
             if hasattr(self, key):
                 setattr(self, key, value)
@@ -303,6 +318,36 @@ def setup_logging():
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s [%(threadName)s] %(message)s'))
     logger.addHandler(handler)
     return logger
+
+
+def log_optional_deps(logger):
+    '''启动时把可选依赖的缺失情况写进日志（只记录，不改变任何降级行为）。
+
+    以前这些库缺了是静默降级：功能悄悄没了，日志里也查不到原因。
+    现在启动日志一行说清缺什么、影响什么，排查时不用猜。
+    '''
+
+    try:
+        checks = [
+            ('numpy', np is not None, '降噪与本地识别的音频处理不可用'),
+            ('requests', requests is not None, '云端翻译与 Ollama 探测不可用'),
+            ('sounddevice', sd is not None, '麦克风采集不可用'),
+            ('pyaudiowpatch', pyaudio_lb is not None, '系统声音环回不可用'),
+            ('assemblyai', RealTimeTranscriber is not None, 'AssemblyAI 云端识别不可用'),
+            ('sherpa-onnx', importlib.util.find_spec('sherpa_onnx') is not None,
+             '本地 X-ASR 识别与 VAD 断句不可用'),
+            ('onnxruntime', importlib.util.find_spec('onnxruntime') is not None,
+             '语义断句（Smart Turn）不可用，回退普通断句'),
+            ('sv-ttk', importlib.util.find_spec('sv_ttk') is not None, '深色主题回落内置样式'),
+        ]
+        missing = [f'{name}（{effect}）' for name, ok, effect in checks if not ok]
+        if missing:
+            logger.warning('缺少可选依赖：%s', '；'.join(missing))
+        else:
+            logger.info('可选依赖齐全：%s', '、'.join(name for name, _ok, _effect in checks))
+    except Exception:
+        pass
+
 
 class Glossary:
     def __init__(self, path=GLOSSARY_FILE):
@@ -736,7 +781,7 @@ class Chunker:
 
 
 def _find_model_file(name):
-    """模型文件查找顺序：环境变量目录、程序同级 Data\\models 与 models、工程 _Models。"""
+    """模型文件查找顺序：环境变量目录、程序同级 Data\\models 与 models。"""
 
     bases = []
     env = os.environ.get('LIVECAPTION_MODEL_DIR')
@@ -836,6 +881,117 @@ class VadTracker:
             if self._errors >= 3:
                 self.available = False
                 self.log.warning('本地 VAD 连续出错，已停用并回退能量兜底')
+
+
+def _smart_turn_mel_filter_bank(sr=16000, n_fft=400, n_mels=80, fmin=0.0, fmax=8000.0):
+    """Whisper 的 slaney mel 滤波器组（纯 numpy 复刻，与官方特征提取逐值一致）。"""
+
+    def hz_to_mel(f):
+        f = np.asarray(f, dtype=np.float64)
+        return np.where(f < 1000.0, f / (200.0 / 3.0),
+                        15.0 + np.log(np.maximum(f, 1e-10) / 1000.0) / (np.log(6.4) / 27.0))
+
+    def mel_to_hz(m):
+        m = np.asarray(m, dtype=np.float64)
+        return np.where(m < 15.0, m * (200.0 / 3.0),
+                        1000.0 * np.exp((np.log(6.4) / 27.0) * (m - 15.0)))
+
+    mel_points = np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2)
+    hz_points = mel_to_hz(mel_points)
+    fft_freqs = np.linspace(0, sr / 2, n_fft // 2 + 1)
+    fb = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float64)
+    for i in range(n_mels):
+        left, center, right = hz_points[i], hz_points[i + 1], hz_points[i + 2]
+        up = (fft_freqs - left) / max(center - left, 1e-10)
+        down = (right - fft_freqs) / max(right - center, 1e-10)
+        fb[i] = np.maximum(0.0, np.minimum(up, down))
+    enorm = 2.0 / (hz_points[2:n_mels + 2] - hz_points[:n_mels])
+    fb *= enorm[:, None]
+    return fb.astype(np.float32)
+
+
+class SmartTurnDetector:
+    """语义断句检测器（Pipecat Smart Turn v3.2，BSD-2-Clause，8MB INT8 ONNX）。
+
+    输入段尾往前最多 8 秒 16k 单声道音频，输出 P(说话人已说完)。只看声学
+    韵律，不看文本。预处理复刻官方 WhisperFeatureExtractor(chunk_length=8,
+    do_normalize=True)：零均值单位方差归一化 + log-mel[80,800]，已与
+    transformers 参考实现逐值核对（最大差 1e-6）。模型文件或 onnxruntime
+    缺失、连续出错时 available=False，调用方回退普通断句，绝不更差。
+    probability 由后台预判线程调用（同一时刻至多一个），ORT session
+    并发 Run 安全；内部状态仅错误计数，竞态无害。
+    """
+
+    WINDOW_SAMPLES = 8 * TARGET_RATE
+
+    def __init__(self, logger):
+        self.log = logger
+        self.available = False
+        self._session = None
+        self._mel_fb = None
+        self._window = None
+        self._errors = 0
+        try:
+            if np is None:
+                self.log.info('语义断句未启用：缺少 numpy')
+                return
+            import onnxruntime as ort
+            path = _find_model_file(SMART_TURN_MODEL_FILE)
+            if path is None:
+                self.log.info('语义断句未启用：找不到 %s 模型文件', SMART_TURN_MODEL_FILE)
+                return
+            so = ort.SessionOptions()
+            so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            so.inter_op_num_threads = 1
+            so.intra_op_num_threads = 4
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            self._session = ort.InferenceSession(
+                str(path), sess_options=so, providers=['CPUExecutionProvider'])
+            self._mel_fb = _smart_turn_mel_filter_bank()
+            self._window = np.hanning(401)[:-1].astype(np.float32)
+            self.available = True
+            self.log.info('语义断句已启用（Smart Turn v3.2）：%s', path)
+        except Exception as exc:
+            self.log.info('语义断句不可用，回退普通断句：%s', exc)
+
+    def _log_mel(self, audio):
+        a = audio.astype(np.float32)
+        a = (a - a.mean()) / np.sqrt(a.var() + 1e-7)
+        n_fft, hop = 400, 160
+        padded = np.pad(a, n_fft // 2, mode='reflect')
+        n_frames = 1 + (len(padded) - n_fft) // hop
+        strides = (padded.strides[0] * hop, padded.strides[0])
+        frames = np.lib.stride_tricks.as_strided(
+            padded, shape=(n_frames, n_fft), strides=strides)
+        frames = np.ascontiguousarray(frames) * self._window
+        spec = np.fft.rfft(frames, n=n_fft, axis=1)
+        power = (spec.real ** 2 + spec.imag ** 2).T[:, :-1]
+        mel = self._mel_fb @ np.ascontiguousarray(power)
+        log_spec = np.log10(np.maximum(mel, 1e-10))
+        log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+        return ((log_spec + 4.0) / 4.0).astype(np.float32)
+
+    def probability(self, samples):
+        """P(已说完)；不可用或出错返回 None（调用方按普通断句走）。"""
+
+        if not self.available:
+            return None
+        try:
+            a = np.asarray(samples, dtype=np.float32).ravel()
+            if len(a) > self.WINDOW_SAMPLES:
+                a = a[-self.WINDOW_SAMPLES:]
+            elif len(a) < self.WINDOW_SAMPLES:
+                a = np.pad(a, (self.WINDOW_SAMPLES - len(a), 0))
+            feats = self._log_mel(a)[None]
+            out = self._session.run(None, {'input_features': feats})[0]
+            self._errors = 0
+            return float(out.ravel()[0])
+        except Exception:
+            self._errors += 1
+            if self._errors >= 3:
+                self.available = False
+                self.log.warning('语义断句连续出错，已停用并回退普通断句')
+            return None
 
 
 class SpectralDenoiser:
@@ -1243,7 +1399,7 @@ class MicCapture:
             modes = [False]
             if host == 'Windows WASAPI':
                 # 独占优先：这台机器的阵列在共享模式下被音频引擎处理到只剩 0.00003，
-                # 独占能拿到 0.034（差约一千倍）。独占打不开（被会议软件占用）才退回共享。
+                # 独占能拿到 0.034（差约一千倍）。独占打不开（被通话软件占用）才退回共享。
                 modes = [True, False]
             for rate, channels, dtype in self._formats(info):
                 for exclusive in modes:
@@ -1378,7 +1534,7 @@ class MicCapture:
 
 
 class LoopbackCapture:
-    '''系统声音（WASAPI 环回）：线上会议里对方的声音也能进字幕。'''
+    '''系统声音（WASAPI 环回）：线上通话里对方的声音也能进字幕。'''
 
     def __init__(self, on_bytes, logger):
         self.on_bytes = on_bytes
@@ -1462,8 +1618,8 @@ def list_input_devices():
         pass
     return names
 
-SYSTEM_PROMPT = '你是会议同传翻译。把用户给出的英文口语译成简体中文，要求：\n1) 只输出译文本身，不要解释、不要加「译文：」、不要加引号或代码块；\n2) 保持原意与语气，口语可以顺一点，但不得增删信息；\n3) 制造业/冲压/电镀/报价类术语按「术语对照」翻译，专有名词、料号、型号保持原样；\n4) 原文是片段、没有主语时，按上下文补全省略成分，不要臆造新的内容。'
-SYSTEM_PROMPT_ZH2EN = 'You are a live conference interpreter. Translate the Chinese speech into natural, professional spoken English. Rules:\n1) Output the translation only — no explanations, no "Translation:" prefix, no quotes, no code blocks;\n2) Preserve the original meaning and tone; smooth conversational phrasing is fine, but never add or drop information;\n3) Use the provided terminology glossary for manufacturing / stamping / plating / quotation terms; keep part numbers, model numbers and proper nouns unchanged;\n4) If the source is a fragment or omits the subject, reconstruct it from context without inventing new content.'
+SYSTEM_PROMPT = '你是实时同传翻译。把用户给出的英文口语译成简体中文，要求：\n1) 只输出译文本身，不要解释、不要加「译文：」、不要加引号或代码块；\n2) 保持原意与语气，口语可以顺一点，但不得增删信息；\n3) 术语按「术语对照」翻译，专有名词、编号、型号保持原样；\n4) 原文是片段、没有主语时，按上下文补全省略成分，不要臆造新的内容。'
+SYSTEM_PROMPT_ZH2EN = 'You are a live conference interpreter. Translate the Chinese speech into natural, professional spoken English. Rules:\n1) Output the translation only — no explanations, no "Translation:" prefix, no quotes, no code blocks;\n2) Preserve the original meaning and tone; smooth conversational phrasing is fine, but never add or drop information;\n3) Use the provided terminology glossary when given; keep codes, model numbers and proper nouns unchanged;\n4) If the source is a fragment or omits the subject, reconstruct it from context without inventing new content.'
 
 
 def detect_direction(text, direction='自动检测（中英互译）'):
@@ -1519,11 +1675,11 @@ def build_flat_prompt(text, context, hits, direction='自动检测（中英互�
 
     这个模型的裸模板会把 prompt 里任何"说明性内容"当成待译文本：
       - 带「上文参考」→ 3/3 次把上文连正文一起复述（单行/多行/中英文都试过）；
-      - 带「术语（必须采用）：quotation → 报价」→ 实机字幕里真的出现了
-        "术语（必须采用）：quotation → 报价 哦，好的……" 与
-        "Glossary (must follow): quotation → quotation Uh, yes……"。
+      - 带「术语（必须采用）：deadline → 截止时间」→ 实机字幕里真的出现了
+        "术语（必须采用）：deadline → 截止时间 哦，好的……" 与
+        "Glossary (must follow): deadline → deadline Uh, yes……"。
     所以上下文和术语表都不发，只发"指令 + 正文"。术语准确度交给模型本身
-    （它是翻译专用模型，quotation / 钝化 / 锌涂层这类常见术语不给表也能译对）。
+    （它是翻译专用模型，常见术语不给表也能译对）。
     '''
 
     reverse = detect_direction(text, direction) == 'zh2en'
@@ -1693,7 +1849,7 @@ class Translator:
         '''测试必须走用户选中的引擎本身：不许悄悄回落到本地，否则测了等于没测。'''
 
         started = time.perf_counter()
-        zh, used = self.translate('Please confirm the quotation before Friday.', [], allow_fallback=False)
+        zh, used = self.translate('Please confirm the schedule before Friday.', [], allow_fallback=False)
         return zh, used, time.perf_counter() - started
 
     def _ollama_alive(self):
@@ -1716,10 +1872,11 @@ class Translator:
     # 4.6.1：整句译文上限从 96 提到 160。96 token 约 70 个汉字，40~55 词的长句
     # 经常正好被截在句尾之前（用户看到的是“中文只翻了一半”）；一次截断还等于白烧一次生成。
     OLLAMA_NUM_PREDICT = 160
-    # 4.6.1：实时行只是“垫底译文”，最后一定会被整句译文覆盖，所以它只求短和快。
-    # 上限压到 48（约 35 个汉字），单次实时生成 0.3 秒左右就收尾，
-    # 能把唯一的 GPU 锁尽快还给 final 的整句翻译，而不是占着锁慢慢吐满 96 token。
-    OLLAMA_NUM_PREDICT_LIVE = 48
+    # 实时行上限与整句一致（160）：48 时长句中文会被截在句尾前，而实时译文
+    # 现在可能被直接定稿（_live_zh_complete），截断就成了最终译文不完整
+    # （2026-12-13 实测）。final 一排队实时流立刻断开让 GPU 锁，上限抬高
+    # 不拖慢整句翻译。
+    OLLAMA_NUM_PREDICT_LIVE = 160
 
     def _ollama_payload(self, messages, stream, num_predict=None):
         # think=False 必给：qwen3.x 默认打开思考链，翻译会先吐上千字推理。
@@ -1736,7 +1893,7 @@ class Translator:
             return
         model = self.cfg.ollama_model
         try:
-            warm_msgs = ([{'role': 'user', 'content': MT_TASK_ZH + '\n\nPlease confirm the quotation before Friday.'}]
+            warm_msgs = ([{'role': 'user', 'content': MT_TASK_ZH + '\n\nPlease confirm the schedule before Friday.'}]
                          if is_mt_model(model) else [{'role': 'user', 'content': 'hi'}])
             payload = {'model': model, 'messages': warm_msgs,
                        'stream': False, 'keep_alive': -1,
@@ -2369,6 +2526,1045 @@ class DeepSeekAsrSession(threading.Thread):
             self.callbacks['state']('stopped', '')
 
 
+# ================= 5.1：X-ASR 本地识别引擎 =================
+XASR_HOTWORD_BOOST = 2.0   # 热词力度：2026-12-09 扫描结论——2.0 唯一零附带损伤
+XASR_NUM_THREADS = 4
+XASR_VAD_MIN_SILENCE = 0.35  # 本地切段静音窗（秒）；5.1 修订由 0.5 收紧到 0.35，段尾延迟主要由它决定
+XASR_MAX_DECODE_SECONDS = 30.0  # 离线单次解码上限（秒）：实测 40s OK / 45s 必崩（self_attn Reshape），留足余量
+XASR_MAX_SEGMENT_SECONDS = 35.0  # 段缓冲兜底强切（秒）：连续语音无停顿时最迟每 35s 强制定稿一次
+XASR_MIN_PAUSE_SECONDS = 0.15  # 验证式切分认定的最小真实停顿（秒）；更短的低能量多是词内间隙，不作句界候选
+# 语义断句（Pipecat Smart Turn v3.2，BSD-2-Clause）：只做否决/延迟，绝不提前切。
+# 段尾静音攒到约 150ms 时在后台线程预判「说完了吗」（VAD 要等满 0.35s 静音
+# 才切段，推理藏进这段等待里，典型情形新增延迟约 0）；VAD 切段时取预判
+# 结果，P(说完) 低于门限才持有。持有上限自段尾（语音结束点）起算
+# SMART_TURN_HOLD_SECONDS：VAD 本来已等 0.35s，故较原切点多等至多约
+# 0.4s，仍无新语音就按原切点定稿；持有期间语音恢复则等下一段结束合并
+# 定稿，合并等待另有上限。预判没赶上时同步推理兜底一次；模型或库
+# 缺失/出错时行为与加入前
+# 完全一致。2026-12-12 离线校准：测试录音真句尾 P≥0.49，句中停顿多
+# ≤0.35，门限取 0.35；窗口含段尾后约 0.2s 静音时真句尾 P 更高、撕句
+# 段仍低；推理 4 线程中位约 53ms（i7-12700H 实测，同步跑会与流式解码
+# 抢 CPU 实测中位 140ms，故必须预判并行）。
+SMART_TURN_MODEL_FILE = 'smart-turn-v3.2-cpu.onnx'
+SMART_TURN_VETO_THRESHOLD = 0.35
+SMART_TURN_HOLD_SECONDS = 0.75  # 自段尾起算；扣除 VAD 已等的 0.35s，新增延迟上限约 0.4s
+SMART_TURN_SPEC_SILENCE_SECONDS = 0.15  # 段尾静音攒到这么多就启动后台预判
+SMART_TURN_SPEC_JOIN_SECONDS = 0.04  # 切段时最多等预判结果这么久，超时照常切
+SMART_TURN_MIN_SEGMENT_SECONDS = 0.8
+SMART_TURN_MAX_SEGMENT_SECONDS = 15.0
+SMART_TURN_MERGE_MAX_SECONDS = 20.0
+
+
+def _initial_asr_choice(cfg):
+    """按 cfg.asr_engine 决定识别下拉框初值（5.1 默认本地引擎）。"""
+
+    eng = getattr(cfg, 'asr_engine', 'local')
+    if eng == 'local':
+        return XASR_ASR_LABEL
+    if eng == 'deepseek':
+        return DEEPSEEK_ASR_LABEL
+    return cfg.asr_model if cfg.asr_model in ASR_MODELS else 'Universal 3.6 Pro'
+
+
+def _xasr_models_available():
+    return (_find_model_file('xasr_stream') is not None
+            and _find_model_file('xasr_offline') is not None)
+
+
+def _load_asr_glossary(path):
+    """读取术语表 glossary.json（唯一数据源）→ (热词[(form, score)], 替换表, 已知型号)。
+
+    文件缺失/损坏时返回空表：引擎照常工作，只是没有术语加成，绝不因此崩溃。
+    """
+
+    hotwords, replacements, models = [], [], []
+    try:
+        data = json.loads(Path(path).read_text('utf-8'))
+        for term in data.get('terms', []):
+            for hw in term.get('hotwords', []):
+                hotwords.append((hw['form'], float(hw.get('score', 2.0))))
+            for item in term.get('replacements', []):
+                replacements.append({'wrong': item['wrong'], 'right': item['right'],
+                                       'context': item.get('context')})
+            if term.get('model'):
+                models.append(term['model'])
+    except Exception:
+        return [], [], []
+    return hotwords, replacements, models
+
+
+_PP_CN_DIGITS = {'零': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
+                 '六': 6, '七': 7, '八': 8, '九': 9}
+_PP_CN_UNITS = {'十': 10, '百': 100, '千': 1000}
+_PP_CN_CHARS = ''.join(_PP_CN_DIGITS) + ''.join(_PP_CN_UNITS)
+_PP_EN_ONES = {'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6,
+               'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10, 'eleven': 11,
+               'twelve': 12, 'thirteen': 13, 'fourteen': 14, 'fifteen': 15,
+               'sixteen': 16, 'seventeen': 17, 'eighteen': 18, 'nineteen': 19}
+_PP_EN_TENS = {'twenty': 20, 'thirty': 30, 'forty': 40, 'fifty': 50,
+              'sixty': 60, 'seventy': 70, 'eighty': 80, 'ninety': 90}
+
+
+def _pp_cn2int(text):
+    if not text or any(c not in _PP_CN_DIGITS and c not in _PP_CN_UNITS for c in text):
+        return None
+    result, num = 0, 0
+    for c in text:
+        if c in _PP_CN_DIGITS:
+            num = _PP_CN_DIGITS[c]
+        else:
+            if num == 0:
+                num = 1
+            result += num * _PP_CN_UNITS[c]
+            num = 0
+    return result + num
+
+
+def _pp_en2int(text):
+    parts = text.lower().replace('-', ' ').split()
+    if len(parts) == 1:
+        return _PP_EN_ONES.get(parts[0], _PP_EN_TENS.get(parts[0]))
+    if len(parts) == 2 and parts[0] in _PP_EN_TENS and parts[1] in _PP_EN_ONES:
+        return _PP_EN_TENS[parts[0]] + _PP_EN_ONES[parts[1]]
+    return None
+
+
+def _pp_num_value(token):
+    if token.isdigit():
+        return int(token)
+    value = _pp_cn2int(token)
+    return value if value is not None else _pp_en2int(token)
+
+
+def _pp_join_model_numbers(text):
+    """型号拼合：ASR 常把型号拆开（A B 十五 C、三 X L、E Plus 二），拼回规范形式。"""
+
+    text = re.sub(r'\b(?:[A-Z] ){1,}[A-Z]\b',
+                  lambda m: m.group(0).replace(' ', ''), text)
+    pat = re.compile(r'\b([A-Za-z]) ([A-Z][a-z]+) ([%s]+|\d+)' % _PP_CN_CHARS)
+
+    def brand(m):
+        n = _pp_num_value(m.group(3))
+        if n is None:
+            return m.group(0)
+        return '%s%s %d' % (m.group(1).upper(), m.group(2).lower(), n)
+
+    text = pat.sub(brand, text)
+    pat = re.compile(r'\b([A-Z]{1,4}) ([%s]+|[A-Za-z]+(?:-[A-Za-z]+)?) ([A-Z]{1,2})\b'
+                     % _PP_CN_CHARS)
+
+    def letter_num_letter(m):
+        n = _pp_num_value(m.group(2))
+        if n is None:
+            return m.group(0)
+        return '%s%d%s' % (m.group(1), n, m.group(3))
+
+    text = pat.sub(letter_num_letter, text)
+    pat = re.compile(r'([%s]|\d) ([A-Z]{2,4})\b' % _PP_CN_CHARS)
+
+    def num_letters(m):
+        n = _pp_num_value(m.group(1))
+        if n is None:
+            return m.group(0)
+        return '%d%s' % (n, m.group(2))
+
+    return pat.sub(num_letters, text)
+
+
+class AsrPostprocessor:
+    """确定性后处理层（零模型、微秒级）：型号拼合 + 术语替换表。
+
+    替换表来自 glossary.json；带上下文约束的条目（near_any / preceded_by）
+    只在语境命中时才替换，避免无脑误伤。
+    """
+
+    def __init__(self, replacements):
+        self.replacements = replacements or []
+
+    def process(self, text):
+        if not text:
+            return text
+        text = _pp_join_model_numbers(text)
+        for rep_item in self.replacements:
+            text = self._apply(text, rep_item)
+        return text
+
+    @staticmethod
+    def _replace_plain(text, wrong, right):
+        if wrong.isascii():
+            pat = re.compile(re.escape(wrong), re.IGNORECASE)
+
+            def repl(m):
+                if m.group(0)[:1].isupper() and right[:1].islower():
+                    return right[:1].upper() + right[1:]
+                return right
+
+            return pat.sub(repl, text)
+        return text.replace(wrong, right)
+
+    @classmethod
+    def _apply(cls, text, rep_item):
+        wrong, right = rep_item['wrong'], rep_item['right']
+        ctx = rep_item.get('context')
+        if not ctx:
+            return cls._replace_plain(text, wrong, right)
+        if ctx.get('type') == 'preceded_by':
+            anchor = ctx['text']
+            return text.replace(anchor + wrong, anchor + right)
+        if ctx.get('type') == 'near_any':
+            window = int(ctx.get('window', 15))
+            words = ctx.get('words', [])
+            out, i = [], 0
+            while True:
+                j = text.find(wrong, i)
+                if j < 0:
+                    out.append(text[i:])
+                    break
+                lo = max(0, j - window)
+                hi = min(len(text), j + len(wrong) + window)
+                if any(w in text[lo:hi] for w in words):
+                    out.append(text[i:j] + right)
+                else:
+                    out.append(text[i:j + len(wrong)])
+                i = j + len(wrong)
+            return ''.join(out)
+        return text
+
+
+class LocalAsrSession(threading.Thread):
+    """本地识别会话（X-ASR）：接口与 SttSession 对齐，可直接互换。
+
+    流式 partial 只供显示；final 一律来自 VAD 切段后的离线重算 + 后处理，
+    绝不把 partial 提升为 final（架构纪律，见 ARCHITECTURE.md）。
+    """
+
+    def __init__(self, audio, callbacks, logger, smart_turn=True):
+        super().__init__(daemon=True, name='xasr-local')
+        self.audio = audio
+        self.callbacks = callbacks
+        self.log = logger
+        self.stop_event = threading.Event()
+        self.reconnects = 0
+        self.final_latencies = []
+        self._flush_requested = False
+        self.early_finals = 0
+        self._iter_prev = ''
+        self._rejected_cuts = set()  # 验证失败的切点（绝对送音位置）；同段内前缀音频不变，结论不会翻案
+        self._online = None
+        self._offline = None
+        self._vad = None
+        self._vad_config = None
+        self._post = None
+        self._smart_turn_enabled = bool(smart_turn)
+        self._smart_turn = None
+        self._smart_turn_stats = {'checked': 0, 'vetoed': 0, 'merged': 0,
+                                  'expired': 0, 'missed': 0, 'fallback': 0, 'spec_launched': 0,
+                                  'spec_block': {}}
+
+    def stop(self, hard=True):
+        self.stop_event.set()
+
+    def force_endpoint(self):
+        """催切：把当前未闭合的语音段立即定稿（内部 VAD 一般已先切好，此时为空操作）。"""
+
+        self._flush_requested = True
+
+    # ---------- 初始化 ----------
+    def _init_engine(self):
+        import sherpa_onnx
+        if np is None:
+            raise RuntimeError('缺少 numpy，本地引擎无法工作')
+        stream_dir = _find_model_file('xasr_stream')
+        offline_dir = _find_model_file('xasr_offline')
+        if stream_dir is None or offline_dir is None:
+            raise RuntimeError('找不到 X-ASR 模型目录（Data\\models\\xasr_stream / xasr_offline）')
+        hotwords, replacements, _models = _load_asr_glossary(ASR_GLOSSARY_FILE)
+        self._post = AsrPostprocessor(replacements)
+        hw_file = None
+        if hotwords:
+            try:
+                hw_path = offline_dir / 'hotwords.generated.txt'
+                hw_path.write_text(''.join('%s :%.3g\n' % (f, sc) for f, sc in hotwords), 'utf-8')
+                hw_file = str(hw_path)
+            except Exception as exc:
+                self.log.warning('X-ASR 热词文件生成失败，本次无热词：%s', exc)
+        self._online = sherpa_onnx.OnlineRecognizer.from_transducer(
+            tokens=str(stream_dir / 'tokens.txt'),
+            encoder=str(stream_dir / 'encoder-epoch-99-avg-1.int8.onnx'),
+            decoder=str(stream_dir / 'decoder-epoch-99-avg-1.onnx'),
+            joiner=str(stream_dir / 'joiner-epoch-99-avg-1.int8.onnx'),
+            num_threads=XASR_NUM_THREADS, sample_rate=TARGET_RATE, feature_dim=80,
+            decoding_method='greedy_search', provider='cpu', model_type='zipformer2')
+        kw = dict(
+            tokens=str(offline_dir / 'tokens.txt'),
+            encoder=str(offline_dir / 'encoder-epoch-99-avg-1.int8.onnx'),
+            decoder=str(offline_dir / 'decoder-epoch-99-avg-1.onnx'),
+            joiner=str(offline_dir / 'joiner-epoch-99-avg-1.int8.onnx'),
+            num_threads=XASR_NUM_THREADS, sample_rate=TARGET_RATE, feature_dim=80,
+            decoding_method='modified_beam_search', provider='cpu')
+        if hw_file:
+            kw['hotwords_file'] = hw_file
+            kw['hotwords_score'] = XASR_HOTWORD_BOOST
+            kw['modeling_unit'] = 'cjkchar+bpe'
+            kw['bpe_vocab'] = str(offline_dir / 'bpe.vocab')
+        self._offline = sherpa_onnx.OfflineRecognizer.from_transducer(**kw)
+        vad_model = _find_model_file('silero_vad.onnx')
+        if vad_model is None:
+            raise RuntimeError('找不到 silero_vad.onnx，本地引擎无法切段')
+        config = sherpa_onnx.VadModelConfig()
+        config.silero_vad.model = str(vad_model)
+        config.silero_vad.threshold = 0.5
+        config.silero_vad.min_silence_duration = XASR_VAD_MIN_SILENCE
+        config.silero_vad.min_speech_duration = 0.2
+        config.silero_vad.window_size = 512
+        config.silero_vad.max_speech_duration = 60.0
+        config.sample_rate = TARGET_RATE
+        config.num_threads = 1
+        config.provider = 'cpu'
+        if not config.validate():
+            raise RuntimeError('本地引擎 VAD 配置校验未通过')
+        self._vad_config = config
+        self._vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=100)
+        if self._smart_turn_enabled:
+            self._smart_turn = SmartTurnDetector(self.log)
+        else:
+            self.log.info('语义断句未启用：设置中已关闭')
+        self.log.info('X-ASR 本地引擎就绪：热词 %d 条、替换 %d 条（glossary.json）',
+                      len(hotwords), len(replacements))
+
+    def _reset_vad(self):
+        try:
+            self._vad.reset()
+            return
+        except Exception:
+            pass
+        try:
+            import sherpa_onnx
+            self._vad = sherpa_onnx.VoiceActivityDetector(self._vad_config,
+                                                          buffer_size_in_seconds=100)
+        except Exception:
+            pass
+
+    def _vad_front(self):
+        # 本机 sherpa-onnx 的 front 是属性而非方法，两种都兼容。
+        front = self._vad.front
+        return front() if callable(front) else front
+
+    @staticmethod
+    def _result_text(res):
+        if isinstance(res, str):
+            return res
+        return getattr(res, 'text', '') or ''
+
+    def _decode_offline_chunk(self, samples):
+        """单块离线解码；长度必须 ≤ XASR_MAX_DECODE_SECONDS（调用方保证）。
+
+        离线 zipformer2 模型对单次输入长度有硬上限（实测 45 秒必崩、
+        40 秒可用），超限会在 encoder self_attn_weights 处 Reshape 失败。
+        """
+
+        st = self._offline.create_stream()
+        st.accept_waveform(TARGET_RATE, samples)
+        self._offline.decode_streams([st])
+        return self._result_text(st.result)
+
+    def _split_for_decode(self, samples):
+        """把长音频切成 ≤XASR_MAX_DECODE_SECONDS 的块。
+
+        切点在标称边界 ±1.5 秒内取 100ms 能量帧最安静处，尽量避开词中间。
+        纯按位置切也能解码，分块只影响拼接质量，不影响安全性。
+        """
+
+        max_len = int(XASR_MAX_DECODE_SECONDS * TARGET_RATE)
+        if samples is None or len(samples) <= max_len:
+            return [samples]
+        win = int(0.1 * TARGET_RATE)
+        search = int(1.5 * TARGET_RATE)
+        chunks = []
+        start = 0
+        while len(samples) - start > max_len:
+            nominal = start + max_len
+            lo = max(start + max_len // 2, nominal - search)
+            hi = min(len(samples) - win, nominal + search,
+                     start + max_len - win // 2)
+            best, best_e = nominal, None
+            i = lo
+            while i <= hi:
+                e = float(np.dot(samples[i:i + win], samples[i:i + win]))
+                if best_e is None or e < best_e:
+                    best_e, best = e, i + win // 2
+                i += win // 2
+            best = min(best, start + max_len)
+            chunks.append(samples[start:best])
+            start = best
+        chunks.append(samples[start:])
+        return chunks
+
+    @staticmethod
+    def _join_chunk_texts(parts):
+        """分块文本拼回整句：两侧都是 ASCII 字母/数字时补一个空格，其余直接相连。"""
+
+        out = ''
+        for p in parts:
+            p = (p or '').strip()
+            if not p:
+                continue
+            if not out:
+                out = p
+            elif out[-1].isascii() and out[-1].isalnum() and p[0].isascii() and p[0].isalnum():
+                out += ' ' + p
+            else:
+                out += p
+        return out
+
+    def _decode_offline_full(self, samples):
+        """整段离线解码：自动分块（单块 ≤XASR_MAX_DECODE_SECONDS），长音频
+        不会触发离线模型的 Reshape 上限；返回后处理前的原始文本。"""
+
+        chunks = self._split_for_decode(samples)
+        if len(chunks) > 1:
+            self.log.info('X-ASR 长段分块解码：音频 %.1fs 切为 %d 块（单块上限 %.0fs）',
+                          len(samples) / TARGET_RATE, len(chunks), XASR_MAX_DECODE_SECONDS)
+        return self._join_chunk_texts([self._decode_offline_chunk(c) for c in chunks])
+
+    def _emit_final(self, samples, _raw=None):
+        if samples is None or len(samples) < TARGET_RATE // 4:
+            return
+        t0 = time.time()
+        raw = self._decode_offline_full(samples) if _raw is None else _raw
+        text = self._post.process(raw) if self._post else raw
+        self.final_latencies.append(time.time() - t0)
+        if text.strip():
+            self.log.info('X-ASR 定稿（音频 %.1fs，解码 %.3fs）：%s',
+                          len(samples) / TARGET_RATE, self.final_latencies[-1], text[:60])
+            self.callbacks['final'](text, '')
+
+    @staticmethod
+    def _should_early_final(text, prev_text, seg_seconds):
+        """提前定稿判定（纯函数，便于自检）：流式文本与上一次 partial 完全
+        一致（连续两次更新稳定）、以句末标点收尾、本段音频 ≥0.8 秒（防碎段）。"""
+
+        if seg_seconds < 0.8 or not text or text != prev_text:
+            return False
+        return text.rstrip()[-1:] in '。！？.!?'
+
+    def _early_cut(self, seg_samples):
+        """提前定稿：不等 VAD 静音窗，立即离线重算当前段并发出 final。"""
+
+        self.early_finals += 1
+        self.log.info('提前定稿：流式句末标点触发（本段音频 %.1fs）', len(seg_samples) / TARGET_RATE)
+        self._emit_final(seg_samples)
+
+    @staticmethod
+    def _sentence_boundary_end(text):
+        """首个“已完成句子”的结束位置（句末标点之后）；没有返回 -1。
+
+        中文句末标点直接算；英文要求标点后跟空格或文本结尾（小数点
+        3.5 后跟数字，天然被排除）。标点前至少 3 个字符，防碎片。
+        """
+
+        if not text:
+            return -1
+        for i, ch in enumerate(text):
+            if i < 3:
+                continue
+            if ch in '。！？':
+                return i + 1
+            if ch in '.!?' and (i + 1 == len(text) or text[i + 1] in ' \t'):
+                return i + 1
+        return -1
+
+    @staticmethod
+    def _find_pause_cut(samples, hint, exclude=frozenset()):
+        """在 hint 之前找最近一处真实停顿，返回停顿中点（样本偏移），没有返回 -1。
+
+        停顿 = 50ms 帧 RMS 连续 ≥XASR_MIN_PAUSE_SECONDS 低于自适应门限，
+        且停顿之前确有语音；exclude 里的中点（本段内已验证失败）跳过。
+        段尾未收口的静音不算（那是 VAD 的活）。纯函数，只看能量包络——
+        声学停顿只是句界候选，是否真是句界由 _try_verified_cut 解码验证。
+        """
+
+        if samples is None or hint is None or hint <= 0:
+            return -1
+        hint = min(int(hint), len(samples))
+        frame = int(0.05 * TARGET_RATE)
+        n = hint // frame
+        if n < 6:
+            return -1
+        seg = samples[:n * frame].reshape(n, frame).astype(np.float64)
+        rms = np.sqrt(np.mean(seg * seg, axis=1) + 1e-12)
+        peak = float(np.percentile(rms, 90))
+        thr = max(0.005, 0.18 * peak)
+        min_run = max(2, int(round(XASR_MIN_PAUSE_SECONDS / 0.05)))
+        best = -1
+        run = 0
+        run_start = 0
+        for i in range(n):
+            if rms[i] < thr:
+                if run == 0:
+                    run_start = i
+                run += 1
+            else:
+                if run >= min_run and run_start > 0:
+                    prev = rms[max(0, run_start - 3):run_start]
+                    if len(prev) and float(prev.max()) >= thr:
+                        mid = (run_start + i) // 2 * frame + frame // 2
+                        if mid not in exclude:
+                            best = mid
+                run = 0
+        return best
+
+    @staticmethod
+    def _ends_sentence(text):
+        """解码文本是否以句末标点收尾（容忍标点后的引号/括号类收尾符）。"""
+
+        closers = '"' + "'" + ')' + '”’」』>'
+        t = (text or '').strip()
+        while t and t[-1] in closers:
+            t = t[:-1].rstrip()
+        return bool(t) and t[-1] in '。！？.!?'
+
+    def _try_verified_cut(self, cur, hint, seg_start_fed):
+        """验证式切分：候选切点必须同时满足 (1) 声学上是真实停顿
+        (2) 切点前音频的离线解码以句末标点收尾。任一不满足就把该切点
+        记入 _rejected_cuts 并回退到更早的停顿重试（≤3 次）；全部失败
+        返回 None——宁可晚切，不撕句子（VAD 与 35s 强切仍是后路）。
+        成功返回 (cut_len, prefix_raw_text)，prefix 已解码，调用方直接
+        交给 _emit_final 复用，不重复解码。"""
+
+        if len(self._rejected_cuts) > 500:
+            self._rejected_cuts.clear()
+        exclude = {p - seg_start_fed for p in self._rejected_cuts}
+        h = int(hint)
+        for _ in range(3):
+            cut = self._find_pause_cut(cur, h, exclude)
+            if cut < int(0.8 * TARGET_RATE):
+                return None
+            raw = self._decode_offline_full(cur[:cut])
+            if self._ends_sentence(raw):
+                return cut, raw
+            self._rejected_cuts.add(seg_start_fed + cut)
+            exclude.add(cut)
+            h = cut - 1
+        return None
+
+    @staticmethod
+    def _frame_rms(a, frame):
+        n = len(a) // frame
+        if n <= 0:
+            return np.zeros(0)
+        seg = a[:n * frame].reshape(n, frame).astype(np.float64)
+        return np.sqrt(np.mean(seg * seg, axis=1) + 1e-12)
+
+    @classmethod
+    def _tail_threshold(cls, cur):
+        """尾巴静音/语音能量门限：按最近 3 秒帧 RMS 的 p90 自适应。"""
+
+        frame = int(0.05 * TARGET_RATE)
+        rms = cls._frame_rms(cur[-3 * TARGET_RATE:], frame)
+        if len(rms) == 0:
+            return 0.008
+        return max(0.008, 0.15 * float(np.percentile(rms, 90)))
+
+    @classmethod
+    def _tail_loud(cls, cur):
+        """cur 尾巴最近 100ms 是否有语音能量（预判作废判断）。"""
+
+        frame = int(0.05 * TARGET_RATE)
+        if len(cur) < 2 * frame:
+            return False
+        rms = cls._frame_rms(cur[-2 * frame:], frame)
+        return bool(len(rms) and rms.max() >= cls._tail_threshold(cur))
+
+    @classmethod
+    def _tail_silence_after_speech(cls, cur):
+        """尾巴约 150ms 静音、其前有语音：段尾静音初现的签名（纯函数）。"""
+
+        frame = int(0.05 * TARGET_RATE)
+        need = max(1, int(round(SMART_TURN_SPEC_SILENCE_SECONDS / 0.05)))
+        if len(cur) < (need + 4) * frame:
+            return False
+        thr = cls._tail_threshold(cur)
+        rms = cls._frame_rms(cur[-(need + 10) * frame:], frame)
+        if len(rms) < need + 2:
+            return False
+        if np.any(rms[-need:] >= thr):
+            return False
+        return bool(np.sum(rms[:-need] >= thr) >= 2)
+
+    def _smart_turn_spec_launch(self, cur, hist, fed, last_partial, spec):
+        """段尾静音初现时启动后台预判；返回 spec 状态。
+
+        VAD 要等满 0.35s 静音才切段，静音攒到约 150ms 就把推理扔进
+        后台线程，藏进这段本来就要等的等待里（此时流式解码负载也低），
+        切段时结果已就绪、新增延迟约 0。语音恢复（尾巴能量回升）作废
+        旧预判，下次静音重新预判；同一时刻最多一个预判线程。窗口取
+        最近 8 秒真实音频（含上一句尾巴与段尾后约 0.2s 静音，离线
+        校准显示比只喂本段、比窗口止于段尾都更准）。
+        """
+
+        det = self._smart_turn
+        if det is None or not det.available:
+            return None
+        cur_start = fed - len(cur)
+        if spec is not None:
+            if spec['cur_start'] != cur_start:
+                spec = None  # 已定稿过，旧预判作废
+            elif spec['done'].is_set() and self._tail_loud(cur):
+                spec = None  # 语音恢复，旧预判作废，等下次静音重判
+            elif spec['done'].is_set() \
+                    and fed - spec['launch_fed'] > int(0.6 * TARGET_RATE) \
+                    and self._tail_silence_after_speech(cur):
+                spec = None  # 预判已过期且又现段尾静音，重新预判
+            else:
+                return spec
+
+        def _block(reason):
+            blocks = self._smart_turn_stats['spec_block']
+            blocks[reason] = blocks.get(reason, 0) + 1
+            return None
+
+        # 流式文本已句末标点收尾时切段也不会否决，不必预判；文本还没
+        # 出来（流式延迟）不拦——那正是预判最容易错过的情形。
+        if self._ends_sentence(last_partial):
+            return _block('partial_final')
+        # cur 含段尾后已攒的静音，段长近似 cur 长减静音；粗筛即可，
+        # 切段时还会按真实段长复核。
+        if len(cur) < int((SMART_TURN_MIN_SEGMENT_SECONDS
+                           + SMART_TURN_SPEC_SILENCE_SECONDS) * TARGET_RATE):
+            return _block('too_short')
+        if len(cur) > int((SMART_TURN_MAX_SEGMENT_SECONDS + 0.4) * TARGET_RATE):
+            return _block('too_long')
+        if not self._tail_silence_after_speech(cur):
+            return _block('no_silence_sig')
+        window = np.array(hist[-8 * TARGET_RATE:], dtype=np.float32)
+        state = {'cur_start': cur_start, 'launch_fed': fed, 'p': None,
+                 'ms': 0.0, 'done': threading.Event()}
+
+        def _run():
+            t0 = time.time()
+            state['p'] = det.probability(window)
+            state['ms'] = (time.time() - t0) * 1000
+            state['done'].set()
+
+        threading.Thread(target=_run, daemon=True,
+                         name='smart-turn-spec').start()
+        self._smart_turn_stats['spec_launched'] += 1
+        return state
+
+    def _smart_turn_veto(self, cur, rel, end_idx, fed, hist, hist_start,
+                         last_partial, spec):
+        """VAD 切段时决定是否持有（只否决、不提前切）。
+
+        优先取后台预判结果（新增延迟约 0）；预判缺失/过期/没赶上时
+        同步推理一次兜底（窗口止于段尾，与离线校准一致；此时流式
+        解码负载低，实测约 50-140ms，只发生在预判错过的段尾）。
+        段太短/太长、流式文本已句末标点收尾、模型不可用或出错，
+        一律不否决（与加入前行为一致）。
+        """
+
+        det = self._smart_turn
+        if det is None or not det.available:
+            return False
+        if rel < int(SMART_TURN_MIN_SEGMENT_SECONDS * TARGET_RATE):
+            return False
+        if rel > int(SMART_TURN_MAX_SEGMENT_SECONDS * TARGET_RATE):
+            return False
+        if self._ends_sentence(last_partial):
+            return False
+        p = None
+        how = ''
+        if spec is not None and spec['cur_start'] == fed - len(cur) \
+                and end_idx - int(0.3 * TARGET_RATE) \
+                <= spec['launch_fed'] \
+                <= end_idx + int(0.45 * TARGET_RATE):
+            t0 = time.time()
+            ready = spec['done'].wait(SMART_TURN_SPEC_JOIN_SECONDS)
+            wait_ms = (time.time() - t0) * 1000
+            if ready and spec['p'] is not None:
+                p = spec['p']
+                how = '预判推理 %.0fms 等待 %.0fms' % (spec['ms'], wait_ms)
+        if p is None:
+            self._smart_turn_stats['missed'] += 1
+            self._smart_turn_stats['fallback'] += 1
+            start = max(hist_start, end_idx - 8 * TARGET_RATE)
+            if hist_start <= start < end_idx <= hist_start + len(hist):
+                window = hist[start - hist_start:end_idx - hist_start]
+            else:
+                window = cur[:rel][-8 * TARGET_RATE:]
+            t0 = time.time()
+            p = det.probability(window)
+            how = '同步推理 %.0fms' % ((time.time() - t0) * 1000)
+            if p is None:
+                return False
+        self._smart_turn_stats['checked'] += 1
+        veto = p < SMART_TURN_VETO_THRESHOLD
+        self.log.info('语义断句：P(说完)=%.3f %s %s',
+                      p, how, '持有等待' if veto else '正常切句')
+        if veto:
+            self._smart_turn_stats['vetoed'] += 1
+        return veto
+
+    @staticmethod
+    def _speech_resumed(tail, ref):
+        """持有切点之后是否已有新语音（纯函数）：50ms 帧 RMS 连续 2 帧过门限。
+
+        门限按被持有段的能量自适应（与 _find_pause_cut 同风格）；跳过尾巴
+        前 100ms（段尾溢出/换气声）。sherpa VAD 的 is_speech_detected 在
+        段弹出后仍为 True（实测），不能用来判恢复，故用能量。
+        """
+
+        if tail is None or len(tail) < int(0.15 * TARGET_RATE):
+            return False
+        frame = int(0.05 * TARGET_RATE)
+        thr = 0.008
+        if ref is not None and len(ref) >= frame:
+            n = len(ref) // frame
+            seg = ref[:n * frame].reshape(n, frame).astype(np.float64)
+            rms = np.sqrt(np.mean(seg * seg, axis=1) + 1e-12)
+            thr = max(0.008, 0.15 * float(np.percentile(rms, 90)))
+        body = tail[int(0.1 * TARGET_RATE):]
+        n = len(body) // frame
+        if n < 2:
+            return False
+        seg = body[:n * frame].reshape(n, frame).astype(np.float64)
+        rms = np.sqrt(np.mean(seg * seg, axis=1) + 1e-12)
+        run = 0
+        for v in rms:
+            run = run + 1 if v >= thr else 0
+            if run >= 2:
+                return True
+        return False
+
+    # ---------- 主循环 ----------
+    def run(self):
+        try:
+            self.callbacks['state']('connecting', 'X-ASR')
+            self._init_engine()
+            if self.stop_event.is_set():
+                return
+            self.callbacks['state']('connected', 'X-ASR')
+            self._loop()
+        except Exception as exc:
+            if not self.stop_event.is_set():
+                self.log.exception('X-ASR 本地引擎异常')
+                self.callbacks['state']('failed', '%s: %s' % (type(exc).__name__, exc))
+        finally:
+            self.callbacks['state']('stopped', '')
+
+    def _loop(self):
+        stream = self._online.create_stream()
+        last_partial = ''
+        fed = 0
+        bnd_prefix = None
+        bnd_fed = 0
+        bnd_stable = 0
+        hist_start = 0
+        hist = np.zeros(0, dtype=np.float32)
+        cur = np.zeros(0, dtype=np.float32)
+        hold_end_idx = None      # 语义断句持有中的切点（绝对送音位置）
+        hold_deadline_fed = 0    # 静音持有上限对应的送音位置
+        hold_merged = False      # 持有期间语音已恢复，等下一段结束合并定稿
+        spec = None              # 语义断句后台预判状态（见 _smart_turn_spec_launch）
+        while not self.stop_event.is_set():
+            if self._flush_requested:
+                self._flush_requested = False
+                if len(cur) >= TARGET_RATE // 2:
+                    self._emit_final(cur)
+                cur = np.zeros(0, dtype=np.float32)
+                hold_end_idx = None
+                hold_merged = False
+                spec = None
+                self._reset_vad()
+                stream = self._online.create_stream()
+                last_partial = ''
+                bnd_prefix = None
+                bnd_stable = 0
+            data = self.audio.get(0.2)
+            if not data:
+                continue
+            samples = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size == 0:
+                continue
+            fed += int(samples.size)
+            cur = np.concatenate([cur, samples])
+            hist = np.concatenate([hist, samples])
+            keep_from = max(hist_start, fed - 9 * TARGET_RATE)  # 9 秒：语义断句窗口要段尾前 8 秒
+            if keep_from > hist_start:
+                hist = hist[keep_from - hist_start:]
+                hist_start = keep_from
+            self._vad.accept_waveform(samples)
+            stream.accept_waveform(TARGET_RATE, samples)
+            while self._online.is_ready(stream):
+                self._online.decode_stream(stream)
+            text = self._result_text(self._online.get_result(stream))
+            if text != last_partial:
+                last_partial = text
+                if text:
+                    self.callbacks['partial'](text, '')
+            # 句界跟踪：partial 内部出现句末标点 = 前一句已说完。记下前缀
+            # 与当时的送音位置；后续更新里前缀保持不变（哪怕尾巴继续长）
+            # 即视为稳定。识别改口把前缀改掉时重新跟踪。
+            _bnd = self._sentence_boundary_end(text)
+            if bnd_prefix is None:
+                if _bnd > 0:
+                    bnd_prefix = text[:_bnd]
+                    bnd_fed = fed
+                    bnd_stable = 0
+            elif text.startswith(bnd_prefix):
+                bnd_stable += 1
+            else:
+                bnd_prefix = None
+                bnd_stable = 0
+                if _bnd > 0:
+                    bnd_prefix = text[:_bnd]
+                    bnd_fed = fed
+            if hold_end_idx is None:
+                # 段尾静音初现就后台预判说完与否，推理藏进 VAD 的静音等待。
+                spec = self._smart_turn_spec_launch(cur, hist, fed, last_partial, spec)
+            seg_drained = False
+            while not self._vad.empty():
+                seg = self._vad_front()
+                seg_drained = True
+                # 注意：必须先拷贝 samples/start 再 pop——pop 后 segment 即被销毁、samples 清空。
+                seg_samples = np.array(seg.samples, dtype=np.float32)
+                end_idx = int(seg.start) + len(seg_samples)
+                self._vad.pop()
+                # 定稿音频取 cur 到本段结尾为止的整段，不用 seg.samples：
+                # Silero 段起点会迟报（实测吃掉 0.2~1s 段首），只发
+                # seg.samples 时被吃掉的段首又随 cur 清零被丢弃，永远
+                # 丢词（“没问”、“分断”的“分”均实测丢过）。cur 自上次
+                # 定稿起无间断累积，按段尾切分即无缝覆盖、每份音频恰好
+                # 定稿一次；段尾必落在静音里，不粘连下一句。映射异常
+                # （段尾不在 cur 内）时回退到 seg.samples 老行为。
+                _rel = end_idx - (fed - len(cur))
+                if hold_end_idx is not None:
+                    # 语义断句持有中又有新段结束：两段合并定稿（治停顿撕句），
+                    # 定稿音频仍是 cur 到新段尾，覆盖无间断。
+                    self._smart_turn_stats['merged'] += 1
+                    self.log.info('语义断句：持有后新段结束，合并定稿（持有切点 %.1fs → 合并段尾 %.1fs）',
+                                  hold_end_idx / TARGET_RATE, end_idx / TARGET_RATE)
+                    hold_end_idx = None
+                    hold_merged = False
+                    spec = None
+                elif self._smart_turn_veto(cur, _rel, end_idx, fed, hist, hist_start,
+                                           last_partial, spec):
+                    # 模型确信没说完：先不定稿、不重置流式识别，cur 继续累积。
+                    # 静音持续到段尾后 SMART_TURN_HOLD_SECONDS 仍无新语音就按
+                    # 原切点定稿；语音恢复则等下一段结束合并（见下方持有处理）。
+                    hold_end_idx = end_idx
+                    hold_deadline_fed = end_idx + int(SMART_TURN_HOLD_SECONDS * TARGET_RATE)
+                    hold_merged = False
+                    spec = None
+                    continue
+                if int(TARGET_RATE * 0.25) <= _rel <= len(cur):
+                    self._emit_final(cur[:_rel])
+                    cur = cur[_rel:]
+                elif _rel > len(cur):
+                    # VAD 段跨越了多次提前定稿：段内前几句已逐句发出，
+                    # seg_samples 是整段旧音频，整段再发就会把前面几句
+                    # 凑成一条重复大长句（2026-12-13 实测）。只发 cur
+                    # 里还没定稿的余段。
+                    if len(cur) >= int(TARGET_RATE * 0.25):
+                        self._emit_final(cur)
+                    cur = np.zeros(0, dtype=np.float32)
+                else:
+                    self._emit_final(seg_samples)
+                    cur = np.zeros(0, dtype=np.float32)
+                spec = None
+                bnd_prefix = None
+                bnd_stable = 0
+                stream = self._online.create_stream()
+                last_partial = ''
+                if hist_start <= end_idx < fed and fed - end_idx <= 3 * TARGET_RATE:
+                    replay = hist[end_idx - hist_start:]
+                    if len(replay) > 0:
+                        stream.accept_waveform(TARGET_RATE, replay)
+                        while self._online.is_ready(stream):
+                            self._online.decode_stream(stream)
+                        cur = replay.copy()
+            if hold_end_idx is not None:
+                _hold_rel = hold_end_idx - (fed - len(cur))
+                if not hold_merged:
+                    _tail = cur[_hold_rel:] if 0 <= _hold_rel <= len(cur) else np.zeros(0, dtype=np.float32)
+                    if self._speech_resumed(_tail, cur[:_hold_rel] if _hold_rel > 0 else cur):
+                        hold_merged = True
+                        self.log.info('语义断句：持有期间语音恢复，转合并等待下一段结束')
+                    elif fed >= hold_deadline_fed:
+                        # 静音持有到上限：按原切点定稿。新增延迟约持有上限
+                        # 减 VAD 本来已等的静音窗（约 0.4s），有界。
+                        self._smart_turn_stats['expired'] += 1
+                        _held_ms = (fed - hold_end_idx) / TARGET_RATE * 1000
+                        self.log.info('语义断句：段尾后 %.0fms 无新语音，按原切点定稿'
+                                      '（较原切点多等约 %.0fms）',
+                                      _held_ms,
+                                      _held_ms - XASR_VAD_MIN_SILENCE * 1000)
+                        hold_end_idx = None
+                        spec = None
+                        if int(TARGET_RATE * 0.25) <= _hold_rel <= len(cur):
+                            self._emit_final(cur[:_hold_rel])
+                            cur = cur[_hold_rel:]
+                        else:
+                            self._emit_final(cur)
+                            cur = np.zeros(0, dtype=np.float32)
+                        bnd_prefix = None
+                        bnd_stable = 0
+                        stream = self._online.create_stream()
+                        last_partial = ''
+                        text = ''
+                        if len(cur) > 0:
+                            _rep = cur[-6 * TARGET_RATE:]
+                            stream.accept_waveform(TARGET_RATE, _rep)
+                            while self._online.is_ready(stream):
+                                self._online.decode_stream(stream)
+                        seg_drained = True  # 本轮已定稿，跳过提前定稿（文本已过期）
+                if hold_end_idx is not None and hold_merged \
+                        and len(cur) >= int(SMART_TURN_MERGE_MAX_SECONDS * TARGET_RATE):
+                    # 合并等待超上限（连续说话且句界验证一直没过）：按持有切点
+                    # 定稿前半，余段继续，避免首句延迟无界增长。
+                    self.log.info('语义断句：合并等待超 %.0fs 上限，按持有切点定稿前半',
+                                  SMART_TURN_MERGE_MAX_SECONDS)
+                    hold_end_idx = None
+                    hold_merged = False
+                    spec = None
+                    if int(TARGET_RATE * 0.25) <= _hold_rel <= len(cur):
+                        self._emit_final(cur[:_hold_rel])
+                        cur = cur[_hold_rel:].copy()
+                    stream = self._online.create_stream()
+                    _rep = cur[-6 * TARGET_RATE:]
+                    if len(_rep) > 0:
+                        stream.accept_waveform(TARGET_RATE, _rep)
+                        while self._online.is_ready(stream):
+                            self._online.decode_stream(stream)
+                    last_partial = ''
+                    text = ''
+                    bnd_prefix = None
+                    bnd_stable = 0
+                    seg_drained = True
+            if not seg_drained and len(cur) >= int(XASR_MAX_SEGMENT_SECONDS * TARGET_RATE):
+                # 兜底强切：连续说话无停顿（看视频/长独白）时 VAD 与提前
+                # 定稿都可能长时间不切段，段缓冲会无限增长（2026-12-09
+                # 65 秒段事故）。到上限即强制定稿并全量重置。
+                # 强切也先尝试句界对齐：验证通过的句界就只发前缀、余段
+                # 继续攒；找不到才整段强发（分块解码兜底，不回退到整段
+                # 单次解码的崩溃老路）。
+                hold_end_idx = None
+                hold_merged = False
+                spec = None
+                _res = self._try_verified_cut(cur, len(cur), fed - len(cur))
+                if _res is not None:
+                    _cut, _raw = _res
+                    _rest = cur[_cut:]
+                    self.log.info('长段强切：连续音频 %.1fs 达到上限，按句界切分（切点 %.1fs）',
+                                  len(cur) / TARGET_RATE, _cut / TARGET_RATE)
+                    self._emit_final(cur[:_cut], _raw)
+                    cur = _rest.copy()
+                    # VAD 不动（同提前定稿的理由）；只重置流式 stream。
+                    stream = self._online.create_stream()
+                    _rep = _rest[-6 * TARGET_RATE:]
+                    if len(_rep) > 0:
+                        stream.accept_waveform(TARGET_RATE, _rep)
+                        while self._online.is_ready(stream):
+                            self._online.decode_stream(stream)
+                else:
+                    self.log.info('长段强切：连续音频 %.1fs 达到上限，强制定稿',
+                                  len(cur) / TARGET_RATE)
+                    self._emit_final(cur)
+                    cur = np.zeros(0, dtype=np.float32)
+                    self._reset_vad()
+                    stream = self._online.create_stream()
+                last_partial = ''
+                text = ''
+                bnd_prefix = None
+                bnd_stable = 0
+            if not seg_drained:
+                if self._should_early_final(text, self._iter_prev, len(cur) / TARGET_RATE):
+                    # 字面情形触发——但触发只说明“某句刚说完”：句末标点是
+                    # 下一句开口后才回填的，此刻 cur 已含下一句开头，整段
+                    # 直发必然撕句（2026-12-09 实测 “…what you are, people.”
+                    # 事故）。改走验证式切分，余下音频回放续识。
+                    _res = self._try_verified_cut(cur, len(cur), fed - len(cur))
+                    if _res is not None:
+                        _cut, _raw = _res
+                        _rest = cur[_cut:]
+                        self.early_finals += 1
+                        self.log.info('提前定稿：句界验证通过（切点 %.1fs / 本段 %.1fs）',
+                                      _cut / TARGET_RATE, len(cur) / TARGET_RATE)
+                        self._emit_final(cur[:_cut], _raw)
+                        cur = _rest.copy()
+                        hold_end_idx = None
+                        hold_merged = False
+                        spec = None
+                        # VAD 不动：其进行中段落跨越切点，段尾仍是余段的
+                        # 有效句界（整块回放进刚 reset 的 VAD 会把它喂聋，
+                        # 见构建说明 6）。只重置流式 stream 并回放余段
+                        # （≤6s）供显示与句界跟踪。
+                        stream = self._online.create_stream()
+                        _rep = _rest[-6 * TARGET_RATE:]
+                        if len(_rep) > 0:
+                            stream.accept_waveform(TARGET_RATE, _rep)
+                            while self._online.is_ready(stream):
+                                self._online.decode_stream(stream)
+                        last_partial = ''
+                        text = ''
+                        bnd_prefix = None
+                        bnd_stable = 0
+                elif bnd_prefix is not None and bnd_stable >= 1:
+                    # 句界情形触发——bnd_fed 是标点“被看见”的时刻（含识别
+                    # 延迟与下一句的开头），不能直接当切点。改走验证式切分：
+                    # 以它为 hint 往前找真实停顿并解码验证；验证通过才切，
+                    # 不过则放弃本次跟踪、等下一个句界。
+                    _seg_start_fed = fed - len(cur)
+                    _res = self._try_verified_cut(cur, bnd_fed - _seg_start_fed, _seg_start_fed)
+                    if _res is not None:
+                        _cut, _raw = _res
+                        _rest = cur[_cut:]
+                        self.early_finals += 1
+                        self.log.info('提前定稿：句界验证通过（切点 %.1fs / 本段 %.1fs）',
+                                      _cut / TARGET_RATE, len(cur) / TARGET_RATE)
+                        self._emit_final(cur[:_cut], _raw)
+                        cur = _rest.copy()
+                        hold_end_idx = None
+                        hold_merged = False
+                        spec = None
+                        # VAD 不动（同路径 a 的理由）；只重置流式 stream。
+                        stream = self._online.create_stream()
+                        _rep = _rest[-6 * TARGET_RATE:]
+                        if len(_rep) > 0:
+                            stream.accept_waveform(TARGET_RATE, _rep)
+                            while self._online.is_ready(stream):
+                                self._online.decode_stream(stream)
+                        last_partial = ''
+                        text = ''
+                    bnd_prefix = None
+                    bnd_stable = 0
+            self._iter_prev = text
+        try:
+            self._vad.flush()
+            while not self._vad.empty():
+                seg = self._vad_front()
+                seg_samples = np.array(seg.samples, dtype=np.float32)
+                end_idx = int(seg.start) + len(seg_samples)
+                self._vad.pop()
+                _rel = end_idx - (fed - len(cur))
+                if int(TARGET_RATE * 0.25) <= _rel <= len(cur):
+                    self._emit_final(cur[:_rel])
+                    cur = cur[_rel:]
+                elif _rel > len(cur):
+                    # 同主循环：提前定稿已消费段内前句，只发余段防重复大长句。
+                    if len(cur) >= int(TARGET_RATE * 0.25):
+                        self._emit_final(cur)
+                    cur = np.zeros(0, dtype=np.float32)
+                else:
+                    self._emit_final(seg_samples)
+                hold_end_idx = None
+            if hold_end_idx is not None and len(cur) >= TARGET_RATE // 4:
+                # 语义断句持有中的音频 VAD 已弹出、flush 不会再产段，整段定稿。
+                self._emit_final(cur)
+        except Exception:
+            pass
+
+
 def srt_time(seconds):
     seconds = max(0.0, float(seconds))
     h = int(seconds // 3600)
@@ -2625,6 +3821,10 @@ class CaptionApp:
         self._live_newline_at = None
         self._follow_bottom = True
         self._chunked_asr = False
+        self._local_asr = False
+        self._local_partial_prev = ''
+        self._local_stable = ''
+        self._local_post = None
         self.last_headers = {}
         self._capture_restarts = 0
         self._capture_restart_at = 0.0
@@ -2643,7 +3843,7 @@ class CaptionApp:
         self._vad_forced_at = 0.0
         self.live_ck_en = ''
         self.live_ck_zh = ''
-        self.root.title('LiveCaption 5.0 — 实时同传')
+        self.root.title('LiveCaption 5.1 — 实时同传')
         self.scale = UI_SCALE
         # 窗口尺寸不要跟着 DPI 无限放大：125%/150% 缩放下，1550x1075 会超出屏幕，
         # 底部控制条直接跑到屏幕外，看起来就像“开始按钮消失”。
@@ -2711,9 +3911,9 @@ class CaptionApp:
         logo.create_text(23, 23, text='LC', fill='#081016', font=('Segoe UI', 15, 'bold'))
         titles = tk.Frame(brand, bg='#0E1721')
         titles.pack(side='left', padx=(14, 0))
-        tk.Label(titles, text='LIVE CAPTION · 5.0', fg='#D8B36A', bg='#0E1721', font=('Segoe UI', 8, 'bold')).pack(anchor='w')
+        tk.Label(titles, text='LIVE CAPTION · 5.1', fg='#D8B36A', bg='#0E1721', font=('Segoe UI', 8, 'bold')).pack(anchor='w')
         tk.Label(titles, text='实时同传', fg='#F6F8FA', bg='#0E1721', font=('Microsoft YaHei UI', 20, 'bold')).pack(anchor='w', pady=(1, 0))
-        self.subtitle_title = tk.Label(titles, text='English → 中文 · AssemblyAI / DeepSeek', fg='#8592A4', bg='#0E1721', font=('Microsoft YaHei UI', 9))
+        self.subtitle_title = tk.Label(titles, text='English → 中文 · AssemblyAI / X-ASR / DeepSeek', fg='#8592A4', bg='#0E1721', font=('Microsoft YaHei UI', 9))
         self.subtitle_title.pack(anchor='w')
         pill = tk.Frame(header, bg='#162330', padx=14, pady=7)
         pill.pack(side='right', padx=18)
@@ -2815,7 +4015,7 @@ class CaptionApp:
         self.focus_side = focus_side
         fs = tk.Frame(focus_side, bg='#121A23', padx=14, pady=12)
         fs.pack(fill='both', expand=True)
-        tk.Label(fs, text='LIVE CAPTION · 5.0', fg='#D8B36A', bg='#121A23', anchor='w', font=('Segoe UI', 8, 'bold')).pack(fill='x')
+        tk.Label(fs, text='LIVE CAPTION · 5.1', fg='#D8B36A', bg='#121A23', anchor='w', font=('Segoe UI', 8, 'bold')).pack(fill='x')
         tk.Label(fs, text='实时同传', fg='#F6F8FA', bg='#121A23', anchor='w', font=('Microsoft YaHei UI', 15, 'bold')).pack(fill='x')
         self.focus_status = tk.Label(fs, text='就绪', fg='#9AB0C8', bg='#121A23', anchor='w', justify='left', wraplength=int(310 * self.scale), font=('Segoe UI', 8))
         self.focus_status.pack(fill='x', pady=(4, 10))
@@ -2875,10 +4075,17 @@ class CaptionApp:
         key_entry.pack(side='left', fill='x', expand=True, ipady=5)
         tk.Button(key_row, text='保存', command=self.save_key, bg='#1C2835', fg='white', relief='flat', padx=9).pack(side='left', padx=(4, 0))
         tk.Label(right, text='识别模型', fg='#A9B5C4', bg='#121A23', font=('Segoe UI', 9, 'bold')).pack(anchor='w')
-        self.asr_var = tk.StringVar(value=self.cfg.asr_model)
+        self.asr_var = tk.StringVar(value=_initial_asr_choice(self.cfg))
         self.asr_combo = make_combo(right, self.asr_var, ASR_MODEL_OPTIONS)
         self.asr_combo.pack(fill='x', pady=(4, 3))
         self.asr_var.trace_add('write', (lambda *_: self._on_asr_changed()))
+        tk.Label(right, text='本地翻译时机（仅 X-ASR）', fg='#A9B5C4', bg='#121A23', font=('Segoe UI', 9, 'bold')).pack(anchor='w')
+        self.translate_mode_var = tk.StringVar(value=_local_mode_label(getattr(self.cfg, 'local_translate_mode', 'preview')))
+        self.translate_mode_combo = make_combo(right, self.translate_mode_var, LOCAL_TRANSLATE_MODE_OPTIONS)
+        self.translate_mode_combo.pack(fill='x', pady=(4, 3))
+        self.translate_mode_hint = tk.Label(right, text='边出边译：识别还在说，预览译文先上屏，定稿后由正式译文替换', fg='#7E8B9D', bg='#121A23', font=('Segoe UI', 8), anchor='w', wraplength=300, justify='left')
+        self.translate_mode_hint.pack(fill='x', pady=(0, 4))
+        self.translate_mode_var.trace_add('write', (lambda *_: self._on_translate_mode_changed()))
         tk.Label(right, text='翻译方向', fg='#A9B5C4', bg='#121A23', font=('Segoe UI', 9, 'bold')).pack(anchor='w')
         self.direction_var = tk.StringVar(value=getattr(self.cfg, 'direction', '自动检测（中英互译）'))
         self.direction_combo = make_combo(right, self.direction_var, DIRECTION_OPTIONS)
@@ -3134,7 +4341,23 @@ class CaptionApp:
                 head = 'English → 中文'
             else:
                 head = '中英互译 · 自动检测'
-            self.subtitle_title.config(text=f'{head} · AssemblyAI / DeepSeek')
+            self.subtitle_title.config(text=f'{head} · AssemblyAI / X-ASR / DeepSeek')
+        except Exception:
+            pass
+
+    def _on_translate_mode_changed(self):
+        """本地翻译时机切换：立即生效（下一段起）并持久化，不用重启、不用停录。"""
+
+        mode = _local_mode_value(self.translate_mode_var.get())
+        if getattr(self.cfg, 'local_translate_mode', 'preview') != mode:
+            self.cfg.local_translate_mode = mode
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+            self.log.info('本地翻译时机已切换：%s', '边出边译（先出预览）' if mode == 'preview' else '定稿后译')
+        try:
+            self.translate_mode_hint.config(text='边出边译：识别还在说，预览译文先上屏，定稿后由正式译文替换' if mode == 'preview' else '定稿后译：等整段定稿才翻译，译文一次到位、不出预览')
         except Exception:
             pass
 
@@ -3142,11 +4365,16 @@ class CaptionApp:
         self._update_subtitle_title()
         choice = self.asr_var.get()
         deepseek = choice == DEEPSEEK_ASR_LABEL
+        local = choice == XASR_ASR_LABEL
         try:
-            self.speaker_check.config(state='disabled' if deepseek else 'normal')
+            self.translate_mode_combo.config(state='normal' if local else 'disabled')
         except Exception:
             pass
-        if deepseek and self.speaker_var.get():
+        try:
+            self.speaker_check.config(state='disabled' if (deepseek or local) else 'normal')
+        except Exception:
+            pass
+        if (deepseek or local) and self.speaker_var.get():
             self.speaker_var.set(False)
         self._update_cost()
 
@@ -3167,6 +4395,9 @@ class CaptionApp:
 
     def _update_cost(self):
         choice = self.asr_var.get()
+        if choice == XASR_ASR_LABEL:
+            self.cost_label.config(text='本地离线 · 免费（不耗额度）')
+            return
         if choice == DEEPSEEK_ASR_LABEL:
             self.cost_label.config(text='≈ $0.058/小时 · 10 秒分片，非实时')
             return
@@ -3374,10 +4605,12 @@ class CaptionApp:
         self.vad_var = tk.BooleanVar(value=self.cfg.vad_endpoint)
         self.denoise_var = tk.BooleanVar(value=self.cfg.denoise)
         self.prefix_var = tk.BooleanVar(value=self.cfg.prefix_commit)
+        self.smart_turn_var = tk.BooleanVar(value=getattr(self.cfg, 'smart_turn', True))
         tk.Checkbutton(body, text='窗口置顶', variable=self.topmost_var, command=(lambda: self.root.attributes('-topmost', self.topmost_var.get())), fg=PAPER_FG, bg=PAPER_BG, selectcolor=PAPER_CARD, activebackground=PAPER_BG, activeforeground=PAPER_FG).pack(anchor='w', padx=16)
         tk.Checkbutton(body, text='本地 VAD 断句：说完立刻切句（5.0）', variable=self.vad_var, fg=PAPER_FG, bg=PAPER_BG, selectcolor=PAPER_CARD, activebackground=PAPER_BG, activeforeground=PAPER_FG).pack(anchor='w', padx=16)
         tk.Checkbutton(body, text='麦克风降噪：压空调/风扇等稳态噪声（5.0）', variable=self.denoise_var, fg=PAPER_FG, bg=PAPER_BG, selectcolor=PAPER_CARD, activebackground=PAPER_BG, activeforeground=PAPER_FG).pack(anchor='w', padx=16)
         tk.Checkbutton(body, text='前缀提交翻译：只翻新增的尾巴（5.0）', variable=self.prefix_var, fg=PAPER_FG, bg=PAPER_BG, selectcolor=PAPER_CARD, activebackground=PAPER_BG, activeforeground=PAPER_FG).pack(anchor='w', padx=16)
+        tk.Checkbutton(body, text='语义断句（Smart Turn）：停顿像没说完时先不切句（5.1 · 仅本地识别）', variable=self.smart_turn_var, fg=PAPER_FG, bg=PAPER_BG, selectcolor=PAPER_CARD, activebackground=PAPER_BG, activeforeground=PAPER_FG).pack(anchor='w', padx=16)
         tk.Button(body, text='术语表（编辑后重新加载）', bg=PAPER_BUTTON, fg=PAPER_FG, relief='flat', pady=5, command=self._edit_glossary).pack(fill='x', padx=16, pady=(14, 4))
         tk.Button(body, text='恢复默认出字参数', bg=PAPER_BUTTON, fg=PAPER_FG, relief='flat', pady=5, command=self._reset_pace_defaults).pack(fill='x', padx=16, pady=(0, 4))
         def save_and_close():
@@ -3456,6 +4689,7 @@ class CaptionApp:
         self.cfg.vad_endpoint = self.vad_var.get()
         self.cfg.denoise = self.denoise_var.get()
         self.cfg.prefix_commit = self.prefix_var.get()
+        self.cfg.smart_turn = self.smart_turn_var.get()
         self.glossary.load()
         self._persist()
         self.set_top_status('设置已保存')
@@ -3465,6 +4699,8 @@ class CaptionApp:
         device = self.device_var.get()
         self.cfg.input_device = '' if device == '（系统默认）' else device
         self.cfg.asr_model = self.asr_var.get()
+        self.cfg.asr_engine = 'local' if self.asr_var.get() == XASR_ASR_LABEL else ('deepseek' if self.asr_var.get() == DEEPSEEK_ASR_LABEL else 'assemblyai')
+        self.cfg.local_translate_mode = _local_mode_value(self.translate_mode_var.get())
         self.cfg.speaker_labels = self.speaker_var.get()
         self.cfg.direction = self.direction_var.get()
         self.cfg.engine = self.engine_var.get()
@@ -3485,6 +4721,10 @@ class CaptionApp:
             if not self._running():
                 has_ds = bool(load_secret(DEEPSEEK_KEY_FILE))
                 self.set_service_state(self.asr_state, 'DeepSeek Key 已保存' if has_ds else '未填 DeepSeek Key', True if has_ds else False)
+        elif self.asr_var.get() == XASR_ASR_LABEL:
+            if not self._running():
+                ok = _xasr_models_available()
+                self.set_service_state(self.asr_state, '本地模型就绪（无需 Key）' if ok else '本地模型缺失，将回退 AAI', True if ok else False)
         else:
             asr_key = self.key_var.get().strip() or load_secret(ASR_KEY_FILE) or ''
             if asr_key and not self._running():
@@ -3635,8 +4875,21 @@ class CaptionApp:
             self.captures = None
         self._persist()
         deepseek_asr = self.asr_var.get() == DEEPSEEK_ASR_LABEL
+        local_asr = self.asr_var.get() == XASR_ASR_LABEL
+        if local_asr and not _xasr_models_available():
+            # 5.1：本地模型缺失 → 明确记录并自动回退 AssemblyAI（无 Key 时拦下并说明）。
+            self.log.warning('X-ASR 本地模型缺失（Data\\models\\xasr_stream / xasr_offline），自动回退 AssemblyAI')
+            local_asr = False
+            if not self.key_var.get().strip():
+                messagebox.showerror('X-ASR 模型缺失', '未找到本地模型文件（Data\\models\\xasr_stream 与 xasr_offline），且未填写 AssemblyAI Key 无法回退。\n请补齐模型文件，或填入 AssemblyAI Key 后重试。')
+                return
         self._chunked_asr = deepseek_asr
-        self._asr_name = 'DeepSeek ASR' if deepseek_asr else 'AssemblyAI'
+        self._asr_name = 'DeepSeek ASR' if deepseek_asr else ('X-ASR 本地识别' if local_asr else 'AssemblyAI')
+        self._local_asr = local_asr
+        self._local_partial_prev = ''
+        self._local_stable = ''
+        if local_asr:
+            self.log.info('本地翻译时机：%s', '边出边译（先出预览，定稿后替换）' if getattr(self.cfg, 'local_translate_mode', 'preview') == 'preview' else '定稿后译')
         if deepseek_asr:
             ds_key = load_secret(DEEPSEEK_KEY_FILE) or (
                 self.cloud_key_var.get().strip() if self.cfg.engine == 'DeepSeek' else ''
@@ -3654,7 +4907,7 @@ class CaptionApp:
                     if not messagebox.askyesno('密钥无法保存', f'{exc}\n仅本次使用，不保存？'):
                         return
         else:
-            if not self.key_var.get().strip():
+            if not local_asr and not self.key_var.get().strip():
                 messagebox.showerror('缺少 API Key', '请先在右侧输入 AssemblyAI API Key。')
                 return
             if not load_secret(ASR_KEY_FILE):
@@ -3710,7 +4963,7 @@ class CaptionApp:
                 params['language_codes'] = ['zh'] if direction == '中文 → 英文' else ['en', 'zh']
             terms = [en for en, _zh in self.glossary.items if en and en.isascii() and len(en) > 2][:30]
             if terms and direction != '中文 → 英文':
-                # 术语直接喂给识别器，减少把 EAU/plating 这类词听错。
+                # 术语直接喂给识别器，减少把专业词听错。
                 params['keyterms_prompt'] = terms
         if not deepseek_asr and self.speaker_var.get():
             params['speaker_labels'] = True
@@ -3730,6 +4983,8 @@ class CaptionApp:
         self._set_mic_badge('启动中', None)
         if deepseek_asr:
             self.partial_label.config(text='正在启动 DeepSeek ASR：每 10 秒一片，非实时')
+        elif local_asr:
+            self.partial_label.config(text='正在启动 X-ASR 本地识别（离线）……')
         else:
             self.partial_label.config(text='正在连接语音识别服务……')
         try:
@@ -3739,7 +4994,14 @@ class CaptionApp:
             messagebox.showerror('音频启动失败', f'{type(exc).__name__}: {exc}')
             self._reset_buttons()
             return
-        if deepseek_asr:
+        if local_asr:
+            self.stt = LocalAsrSession(
+                audio=self.audio,
+                callbacks={'partial': self._on_partial, 'final': self._on_final, 'state': self._on_stt_state, 'error': self._on_stt_error},
+                logger=self.log,
+                smart_turn=getattr(self.cfg, 'smart_turn', True),
+            )
+        elif deepseek_asr:
             self.stt = DeepSeekAsrSession(
                 api_key=ds_key,
                 audio=self.audio,
@@ -3947,6 +5209,8 @@ class CaptionApp:
             self.wall_started = time.time()
         if name == 'DeepSeek ASR':
             self.set_top_status('DeepSeek ASR 分片识别中（每片约 10 秒）')
+        elif name.startswith('X-ASR'):
+            self.set_top_status('X-ASR 本地识别中（离线 · 免费）')
         else:
             self.set_top_status('正在实时识别与翻译')
         self.set_service_state(self.asr_state, '已连接', True)
@@ -3979,7 +5243,9 @@ class CaptionApp:
         name = getattr(self, '_asr_name', 'AssemblyAI')
         self.set_service_state(self.asr_state, '已断开', False)
         self.set_top_status('识别中断')
-        if name == 'DeepSeek ASR':
+        if name.startswith('X-ASR'):
+            hint = 'X-ASR 本地引擎失败。\n\n常见原因：模型文件缺失或损坏（Data\\models\\xasr_stream / xasr_offline）、glossary.json 格式错误。\n也可以在设置里改选 AssemblyAI 继续使用。'
+        elif name == 'DeepSeek ASR':
             hint = 'DeepSeek ASR 失败。\n\n常见原因：DeepSeek 账户余额不足、Key 失效、网络不通。\nDeepSeek ASR 与翻译共用余额，请先到 platform.deepseek.com 充值。'
         else:
             hint = '常见原因：网络/代理不通、AssemblyAI 额度用完、Key 失效。点「一键诊断」可逐项检查。'
@@ -4006,11 +5272,78 @@ class CaptionApp:
         # AssemblyAI 实时模式：服务端给我的 partial 就是“这一句到目前为止的全文”，
         # 直接整段显示。以前过一遍 remaining()，超过 max_words（35 词）时会被本地
         # 强行“提交”掉前半段，列表里只剩后半句——这就是长英文像没显示的原因。
+        if getattr(self, '_local_asr', False):
+            self._ui(self._show_local_partial, clean_text(text))
+            return
         self._ui(self._show_live, clean_text(text))
+
+    @staticmethod
+    def _stable_prefix(prev, cur):
+        """两个连续 partial 的公共前缀，尾部收到词边界：英文不切半个词，
+        中文按字即可。识别改口时公共前缀自然缩短，不会把改掉的话当稳定。"""
+
+        if not prev or not cur:
+            return ''
+        n = 0
+        for a, b in zip(prev, cur):
+            if a != b:
+                break
+            n += 1
+        stable = cur[:n]
+        if 0 < n < len(cur) and stable[-1].isascii() and stable[-1].isalnum() \
+                and cur[n].isascii() and cur[n].isalnum():
+            cut = stable.rfind(' ')
+            stable = stable[:cut] if cut > 0 else ''
+        return stable.strip()
+
+    def _show_local_partial(self, text):
+        """本地引擎 partial 分发（主线程执行）。
+
+        final 模式：与 5.1 原行为一致，partial 原样上屏显示；实时翻译被
+        _maybe_translate_live 的模式守卫挡住，翻译一律等定稿。
+        preview 模式：只把“稳定前缀”（连续两次 partial 的公共部分）过一道
+        后处理层，再喂给 _show_live——显示与前缀提交实时翻译都走 5.0 既有
+        机器；定稿到达后由既有 _display_final 链路以正式译文替换预览。
+        后处理只作用于送翻文本，绝不改识别会话自身的状态。
+        """
+
+        if self.closing:
+            return
+        text = (text or '').strip()
+        if getattr(self.cfg, 'local_translate_mode', 'preview') != 'preview':
+            self._show_live(text)
+            return
+        prev = self._local_partial_prev
+        if prev and text and not text.startswith(prev) and not prev.startswith(text):
+            # 与上一段 partial 毫无延续关系：识别已切到新一段，
+            # 实时面板先复位，稳定状态从零重新攒。
+            self._local_stable = ''
+            self._local_partial_prev = text
+            self._show_live('')
+            return
+        stable = self._stable_prefix(prev, text)
+        self._local_partial_prev = text
+        if len(stable) <= len(self._local_stable):
+            return
+        self._local_stable = stable
+        feed = stable
+        try:
+            if self._local_post is None:
+                _hw, _reps, _md = _load_asr_glossary(ASR_GLOSSARY_FILE)
+                self._local_post = AsrPostprocessor(_reps)
+            feed = self._local_post.process(stable) or stable
+        except Exception:
+            feed = stable
+        if feed:
+            self.log.debug('本地预览送翻（稳定前缀 %d 字）：%s', len(feed), feed[:40])
+            self._show_live(feed)
 
     def _on_final(self, text, speaker):
         now = elapsed_at(self.clock_offset, self.session_started, time.time())
         self._last_partial_at = 0.0
+        if getattr(self, '_local_asr', False):
+            self._local_partial_prev = ''
+            self._local_stable = ''
         text = clean_text(text)
         if len(text.split()) > 22:
             self.log.info('长句 final：%d 字符 / %d 词', len(text), len(text.split()))
@@ -4476,6 +5809,8 @@ class CaptionApp:
     def _maybe_translate_live(self, text):
         '''实时行的译文：攒够几个词就翻一次，只保留最新一次的请求。'''
 
+        if getattr(self, '_local_asr', False) and getattr(self.cfg, 'local_translate_mode', 'preview') == 'final':
+            return  # 5.1 修订：本地“定稿后译”模式，partial 只显示、不送实时翻译
         words = len(text.split())
         cjk = len(re.findall(r'[\u4e00-\u9fff]', text))
         if words < 2 and cjk < 3:
@@ -4793,7 +6128,15 @@ class CaptionApp:
         min_len = max(6, int(fin_words * 0.8))
         if fin_cjk >= 6:
             min_len = max(min_len, int(fin_cjk * 0.5))
-        return len(zh) >= min_len
+        if len(zh) < min_len:
+            return False
+        # 译文被 token 上限/流中断截在半句时，源文覆盖率和长度都能过关，
+        # 只有句尾露馅：final 是完整句（句末标点收尾）而译文没有收尾标点，
+        # 就不能直接定稿，必须整句重翻（2026-12-13 实测“翻译不完整”）。
+        fin = (text or '').rstrip()
+        if fin and fin[-1] in '.!?。！？…' and zh[-1] not in '.!?。！？…”’"\')）】':
+            return False
+        return True
 
     def _clear_live(self):
         if self.closing:
@@ -5119,7 +6462,10 @@ class CaptionApp:
                     ent = entry['en']
                     if ck_en and ck_zh and ent.startswith(ck_en) and self._prefix_boundary(ent, ck_en):
                         suffix = ent[len(ck_en):].strip()
-                        if not suffix and seeded:
+                        if not suffix and seeded and not (
+                                ent.rstrip()[-1:] in '.!?。！？…'
+                                and (entry.get('zh') or '').rstrip()[-1:]
+                                not in '.!?。！？…”’"\')）】'):
                             with self.pairs_lock:
                                 self.pairs.append((entry['en'], entry['zh']))
                                 self.pairs = self.pairs[-12:]
@@ -5543,7 +6889,7 @@ def probe_input(cfg, seconds=1.0):
     try:
         cap.start()
     except Exception as exc:
-        return [f'打开失败：{type(exc).__name__}: {exc}', '排查：设备是否被会议软件独占 / 是否被禁用 / 采样率是否被其他程序改掉']
+        return [f'打开失败：{type(exc).__name__}: {exc}', '排查：设备是否被通话软件独占 / 是否被禁用 / 采样率是否被其他程序改掉']
     peak = 0.0
     started = time.time()
     while time.time() - started < seconds:
@@ -5604,6 +6950,8 @@ def diagnose_all(cfg=None):
         lines.append('DeepSeek ASR: 文件式接口，10 秒分片；≤120 秒 / 8 MiB；非流式')
     lines.append(f'输入源      : {cfg.input_source}' + (f' / {cfg.input_device}' if cfg.input_device else ''))
     lines.append(f'断句模式    : {cfg.segmentation}（超时 {cfg.translate_timeout}s）')
+    _st_model = _find_model_file(SMART_TURN_MODEL_FILE)
+    lines.append(f'语义断句    : {"开" if getattr(cfg, "smart_turn", True) else "关"} · 模型 {"已找到" if _st_model else "缺失（回退普通断句）"} · onnxruntime {"OK" if importlib.util.find_spec("onnxruntime") is not None else "缺失"}')
     try:
         pause = cfg.pause_seconds / 2.0 if cfg.segmentation == '快速出字' else cfg.pause_seconds
         pause = max(0.8, pause)
@@ -5633,7 +6981,7 @@ def missing_briefly():
         if module is None:
             missing.append(name)
     if missing:
-        return '缺少依赖：' + '、'.join(missing) + '\n请先执行：pip install -r requirements.txt\n（或运行 python LiveCaption_3_1.py --setup 自动安装；requirements.txt 与程序放在同一目录）'
+        return '缺少依赖：' + '、'.join(missing) + '\n请先执行：pip install -r requirements.txt\n（或运行 python LiveCaption.py --setup 自动安装；requirements.txt 与程序放在同一目录）'
     return ''
 
 PACKAGES = ['requests', 'numpy', 'sounddevice', 'assemblyai', 'sv-ttk', 'pyaudiowpatch']
@@ -5660,6 +7008,7 @@ def setup_packages():
 def main():
     global UI_SCALE
     logger = setup_logging()
+    log_optional_deps(logger)
     argv = [a.lower() for a in sys.argv[1:]]
     if '--setup' in argv:
         return setup_packages()

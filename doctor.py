@@ -53,10 +53,15 @@ for pkg, label in [("numpy", "numpy"), ("httpx", "httpx"), ("requests", "request
         report("FAIL", f"Dependency missing: {label}",
                "Run setup.bat, or: pip install -r requirements.txt (inside the venv)")
 if importlib.util.find_spec("sherpa_onnx"):
-    report("OK", "Dependency installed: sherpa-onnx (VAD engine)")
+    report("OK", "Dependency installed: sherpa-onnx (local ASR + VAD engine)")
 else:
-    report("WARN", "sherpa-onnx missing — VAD endpointing will be disabled",
+    report("WARN", "sherpa-onnx missing — local ASR and VAD endpointing will be disabled",
            "pip install sherpa-onnx (inside the venv)")
+if importlib.util.find_spec("onnxruntime"):
+    report("OK", "Dependency installed: onnxruntime (Smart Turn endpointing)")
+else:
+    report("WARN", "onnxruntime missing — Smart Turn semantic endpointing will be disabled",
+           "pip install onnxruntime (inside the venv)")
 
 # GPU
 smi = shutil.which("nvidia-smi")
@@ -102,11 +107,24 @@ else:
     report("WARN", "silero_vad.onnx not found — VAD endpointing will be disabled",
            "Run setup.bat, or download it into models\\ — link in SETUP.md step 3")
 
+# Local ASR models (5.1 default engine; model files are not in the repo)
+for name in ("xasr_stream", "xasr_offline"):
+    if any((p / name).exists() for p in (ROOT / "models", DATA / "models")):
+        report("OK", f"Local ASR model found: {name}")
+    else:
+        report("WARN", f"{name} not found — local ASR unavailable, cloud ASR still works",
+               "Put the model folder in models\\ or Data\\models\\ (see SETUP.md)")
+if any((p / "smart-turn-v3.2-cpu.onnx").exists() for p in (ROOT / "models", DATA / "models")):
+    report("OK", "Smart Turn model found")
+else:
+    report("WARN", "smart-turn-v3.2-cpu.onnx not found — semantic endpointing off, VAD cuts still work",
+           "Optional: put the model file in models\\ (see SETUP.md)")
+
 # API keys (existence only — contents are never read or printed)
 if (DATA / "assemblyai.key").exists():
     report("OK", "AssemblyAI key file found (Data\\assemblyai.key)")
 else:
-    report("WARN", "No AssemblyAI key file — you can also paste the key in the app's Settings",
+    report("WARN", "No AssemblyAI key file (only needed for the optional cloud ASR) — or paste it in Settings",
            "Free key at https://www.assemblyai.com")
 
 print("=" * 56)
